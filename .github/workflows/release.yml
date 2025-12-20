@@ -1,0 +1,267 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: skygenesisenterprise/github-enterprise
+          tags: |
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build binary
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -a -installsuffix cgo -o sky-genesis-enterprise-linux-amd64 cmd/server/main.go
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -a -installsuffix cgo -o sky-genesis-enterprise-linux-arm64 cmd/server/main.go
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -a -installsuffix cgo -o sky-genesis-enterprise-darwin-amd64 cmd/server/main.go
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -a -installsuffix cgo -o sky-genesis-enterprise-windows-amd64.exe cmd/server/main.go
+
+      - name: Create release archives
+        run: |
+          mkdir -p release
+          tar -czf release/sky-genesis-enterprise-linux-amd64.tar.gz sky-genesis-enterprise-linux-amd64
+          tar -czf release/sky-genesis-enterprise-linux-arm64.tar.gz sky-genesis-enterprise-linux-arm64
+          tar -czf release/sky-genesis-enterprise-darwin-amd64.tar.gz sky-genesis-enterprise-darwin-amd64
+          zip release/sky-genesis-enterprise-windows-amd64.zip sky-genesis-enterprise-windows-amd64.exe
+
+      - name: Generate SBOM
+        run: |
+          go install github.com/anchore/syft@latest
+          syft . -o cyclonedx-json > sbom.json
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/*
+            sbom.json
+            docker-compose.yml
+            LICENSE
+            README.md
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Update GitHub App Manifest
+        run: |
+          # This section helps GitHub recognize the repository as a GitHub App
+          echo "Creating GitHub App manifest reference..."
+          cat > app-manifest.yml << 'EOF'
+          name: Sky Genesis Enterprise
+          url: https://github.com/skygenesisenterprise/github-enterprise
+          hook_attributes:
+            url: https://skygenesisenterprise.com/webhook/github
+          permissions:
+            contents: read
+            metadata: read
+            issues: read
+            pull_requests: read
+            members: read
+            administration: read
+          events:
+            - installation
+            - installation_repositories
+            - ping
+          EOF
+          
+          echo "GitHub App manifest created for reference"
+          
+      - name: Create Docker Compose Example
+        run: |
+          mkdir -p examples
+          cat > examples/docker-compose.example.yml << 'EOF'
+          version: '3.8'
+          
+          services:
+            sky-genesis-enterprise:
+              image: skygenesisenterprise/github-enterprise:${{ github.ref_name }}
+              ports:
+                - "8080:8080"
+              environment:
+                - GITHUB_APP_ID=\${GITHUB_APP_ID}
+                - GITHUB_PRIVATE_KEY=\${GITHUB_PRIVATE_KEY}
+                - GITHUB_WEBHOOK_SECRET=\${GITHUB_WEBHOOK_SECRET}
+                - DB_HOST=postgres
+                - DB_PORT=5432
+                - DB_USER=postgres
+                - DB_PASSWORD=\${DB_PASSWORD}
+                - DB_NAME=sky_genesis
+              depends_on:
+                - postgres
+              restart: unless-stopped
+              
+            postgres:
+              image: postgres:16-alpine
+              environment:
+                - POSTGRES_DB=sky_genesis
+                - POSTGRES_USER=postgres
+                - POSTGRES_PASSWORD=\${DB_PASSWORD}
+              volumes:
+                - postgres_data:/var/lib/postgresql/data
+              restart: unless-stopped
+              
+          volumes:
+            postgres_data:
+          EOF
+
+      - name: Generate App Marketplace Metadata
+        run: |
+          mkdir -p .github/marketplace
+          cat > .github/marketplace/app.yml << 'EOF'
+          # GitHub Marketplace Metadata
+          name: Sky Genesis Enterprise
+          description: Enterprise DevOps control plane for governed releases, deployment authorization, and CI/CD orchestration
+          url: https://github.com/skygenesisenterprise/github-enterprise
+          
+          category:
+            - CI
+            - Deployment
+            - Monitoring
+          
+          pricing:
+            - plan: Free
+              price: 0
+              description: Basic features for individual developers
+            - plan: Team
+              price: 49
+              description: Advanced features for teams
+            - plan: Enterprise
+              price: 199
+              description: Full enterprise features with priority support
+              
+          # GitHub App Configuration
+          app_type: github_app
+          webhook_url: https://skygenesisenterprise.com/webhook/github
+          
+          permissions:
+            contents: read
+            metadata: read
+            issues: read
+            pull_requests: read
+            members: read
+            administration: read
+            
+          events:
+            - installation
+            - installation_repositories
+            - ping
+            - release
+            - deployment
+          EOF
+
+      - name: Notify Slack
+        if: success()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: success
+          channel: '#releases'
+          text: |
+            🚀 Sky Genesis Enterprise ${{ github.ref_name }} has been released!
+            
+            📦 Docker Image: skygenesisenterprise/github-enterprise:${{ github.ref_name }}
+            🔗 GitHub Release: https://github.com/skygenesisenterprise/github-enterprise/releases/tag/${{ github.ref_name }}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  security-scan:
+    runs-on: ubuntu-latest
+    needs: build-and-release
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: skygenesisenterprise/github-enterprise:${{ github.ref_name }}
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+
+      - name: Upload Trivy scan results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+      - name: Run Gosec Security Scanner
+        uses: securego/gosec@master
+        with:
+          args: '-fmt sarif -out gosec.sarif ./...'
+
+      - name: Upload Gosec results
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'gosec.sarif'
+
+  publish-docs:
+    runs-on: ubuntu-latest
+    needs: build-and-release
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install documentation dependencies
+        run: |
+          npm install -g mkdocs-material
+          npm install -g mkdocs-plugin-git-revision-date-localized
+          npm install -g mkdocs-plugin-git-committers
+
+      - name: Build documentation
+        run: |
+          mkdocs build
+
+      - name: Deploy to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v3
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./site
